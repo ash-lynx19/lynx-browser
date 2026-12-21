@@ -1,0 +1,18 @@
+[package]
+name = "lynx-app"
+description = "Lynx Browser executable"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "lynx"
+path = "src/main.rs"
+
+[dependencies]
+lynx-core = { path = "../lynx-core" }
+
+[lints]
+workspace = true

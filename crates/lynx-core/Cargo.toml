@@ -1,0 +1,11 @@
+[package]
+name = "lynx-core"
+description = "Platform-independent tab model and lifecycle state machine for Lynx Browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
