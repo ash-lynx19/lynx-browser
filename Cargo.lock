@@ -1104,6 +1104,8 @@ dependencies = [
  "lynx-core",
  "serde_json",
  "tao",
+ "webview2-com",
+ "windows-core",
  "wry",
 ]
 

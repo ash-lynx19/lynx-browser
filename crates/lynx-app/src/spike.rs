@@ -1,20 +1,26 @@
 //! WebView2 architecture spike (Windows only).
 //!
 //! Validates: one shared environment, a locked-down UI profile plus a content
-//! profile, tabs as child WebViews, hidden-tab handling and the low memory
-//! target. Not production code: the UI is loaded from an inline string rather
-//! than the planned `lynx://ui/` protocol.
+//! profile, tabs as child WebViews, and the background-tab policy from
+//! `lynx_core::policy` (low memory target, then discard and lazy recreate).
+//! Not production code: the UI is loaded from an inline string rather than the
+//! planned `lynx://ui/` protocol.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use lynx_core::omnibox;
+use lynx_core::policy::{self, Action, PolicyConfig, TabInfo};
+use lynx_core::{TabId, TabState};
 use tao::dpi::LogicalSize as WindowSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Window, WindowBuilder};
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+use windows_core::{Interface, BOOL};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{
-    MemoryUsageLevel, NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder,
+    MemoryUsageLevel, NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
     WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
@@ -22,21 +28,64 @@ const UI_PROFILE: &str = "lynx-ui";
 const CONTENT_PROFILE: &str = "lynx-default";
 const UI_HEIGHT: f64 = 96.0;
 const START_PAGE: &str = "https://duckduckgo.com/";
+const TICK: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 enum UserEvent {
     /// Raw JSON message from the browser UI.
     Ui(String),
     Title(u64, String),
-    Url(u64, String),
+    /// Page load started (`true`) or finished (`false`) for a tab.
+    Page(u64, bool, String),
     NewTab(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyMode {
+    Off,
+    Default,
+    Aggressive,
+}
+
+impl PolicyMode {
+    fn parse(s: &str) -> Self {
+        match s {
+            "default" => Self::Default,
+            "aggressive" => Self::Aggressive,
+            _ => Self::Off,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Default => "default",
+            Self::Aggressive => "aggressive",
+        }
+    }
+
+    fn config(self) -> Option<PolicyConfig> {
+        match self {
+            Self::Off => None,
+            Self::Default => Some(PolicyConfig::default()),
+            Self::Aggressive => Some(PolicyConfig {
+                suspend_after: Duration::from_secs(5),
+                discard_after: Duration::from_secs(60),
+                keep_warm: 1,
+            }),
+        }
+    }
 }
 
 struct Tab {
     id: u64,
-    view: WebView,
+    /// `None` while the tab is discarded.
+    view: Option<WebView>,
+    state: TabState,
     title: String,
     url: String,
+    loading: bool,
+    last_active: Instant,
 }
 
 struct Browser {
@@ -45,7 +94,7 @@ struct Browser {
     tabs: Vec<Tab>,
     active: Option<u64>,
     next_id: u64,
-    low_mem: bool,
+    policy: PolicyMode,
     proxy: EventLoopProxy<UserEvent>,
     // Kept alive for the lifetime of the UI webview.
     _context: WebContext,
@@ -77,6 +126,29 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
     }
 }
 
+fn state_name(state: TabState) -> &'static str {
+    match state {
+        TabState::Active => "active",
+        TabState::Background => "background",
+        TabState::Suspended => "suspended",
+        TabState::Discarded => "discarded",
+    }
+}
+
+/// Whether the page is playing audio. Errs on the side of "yes" so a tab we
+/// cannot inspect (older runtime) is never discarded by mistake.
+fn is_audible(view: &WebView) -> bool {
+    let Ok(webview8) = view.webview().cast::<ICoreWebView2_8>() else {
+        return true;
+    };
+    let mut playing = BOOL(0);
+    // SAFETY: `playing` is a valid out-pointer for the duration of the call.
+    match unsafe { webview8.IsDocumentPlayingAudio(&mut playing) } {
+        Ok(()) => playing.as_bool(),
+        Err(_) => true,
+    }
+}
+
 impl Browser {
     fn layout(&self) {
         let (w, h) = content_size(&self.window);
@@ -84,28 +156,24 @@ impl Browser {
             "ui bounds",
             self.ui.set_bounds(rect(0.0, 0.0, w, UI_HEIGHT)),
         );
-        if let Some(tab) = self.tabs.iter().find(|t| Some(t.id) == self.active) {
+        if let Some(view) = self.active_view() {
             warn(
                 "tab bounds",
-                tab.view.set_bounds(rect(0.0, UI_HEIGHT, w, h - UI_HEIGHT)),
+                view.set_bounds(rect(0.0, UI_HEIGHT, w, h - UI_HEIGHT)),
             );
         }
     }
 
-    fn new_tab(&mut self, input: &str) {
-        let id = self.next_id;
-        self.next_id += 1;
-        let url = omnibox::normalize(input);
+    fn create_view(&self, id: u64, url: &str) -> wry::Result<WebView> {
         let (w, h) = content_size(&self.window);
         let (p_window, p_title, p_load) =
             (self.proxy.clone(), self.proxy.clone(), self.proxy.clone());
-
-        let built = WebViewBuilder::new()
+        WebViewBuilder::new()
             // Share the UI webview's environment: one browser process group.
             .with_environment(self.ui.environment())
             .with_profile_name(CONTENT_PROFILE)
             .with_bounds(rect(0.0, UI_HEIGHT, w, h - UI_HEIGHT))
-            .with_url(&url)
+            .with_url(url)
             .with_new_window_req_handler(move |target, _features| {
                 let _ = p_window.send_event(UserEvent::NewTab(target));
                 NewWindowResponse::Deny
@@ -113,18 +181,27 @@ impl Browser {
             .with_document_title_changed_handler(move |title| {
                 let _ = p_title.send_event(UserEvent::Title(id, title));
             })
-            .with_on_page_load_handler(move |_event, url| {
-                let _ = p_load.send_event(UserEvent::Url(id, url));
+            .with_on_page_load_handler(move |event, url| {
+                let started = matches!(event, PageLoadEvent::Started);
+                let _ = p_load.send_event(UserEvent::Page(id, started, url));
             })
-            .build_as_child(&self.window);
+            .build_as_child(&self.window)
+    }
 
-        match built {
+    fn new_tab(&mut self, input: &str) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let url = omnibox::normalize(input);
+        match self.create_view(id, &url) {
             Ok(view) => {
                 self.tabs.push(Tab {
                     id,
-                    view,
+                    view: Some(view),
+                    state: TabState::Background,
                     title: String::new(),
                     url,
+                    loading: true,
+                    last_active: Instant::now(),
                 });
                 self.activate(id);
             }
@@ -133,38 +210,52 @@ impl Browser {
     }
 
     fn activate(&mut self, id: u64) {
-        if !self.tabs.iter().any(|t| t.id == id) {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
             return;
+        };
+        // Recreate the WebView of a discarded tab on demand.
+        if self.tabs[pos].view.is_none() {
+            let url = self.tabs[pos].url.clone();
+            match self.create_view(id, &url) {
+                Ok(view) => {
+                    self.tabs[pos].view = Some(view);
+                    self.tabs[pos].loading = true;
+                }
+                Err(e) => {
+                    eprintln!("lynx spike: restoring tab failed: {e}");
+                    return;
+                }
+            }
         }
         self.active = Some(id);
+        let now = Instant::now();
         let (w, h) = content_size(&self.window);
-        for tab in &self.tabs {
+        for tab in &mut self.tabs {
             if tab.id == id {
-                warn("show", tab.view.set_visible(true));
-                warn(
-                    "bounds",
-                    tab.view.set_bounds(rect(0.0, UI_HEIGHT, w, h - UI_HEIGHT)),
-                );
-                warn(
-                    "memory level",
-                    tab.view.set_memory_usage_level(MemoryUsageLevel::Normal),
-                );
-                warn("focus", tab.view.focus());
+                tab.state = TabState::Active;
+                if let Some(view) = &tab.view {
+                    warn("show", view.set_visible(true));
+                    warn(
+                        "bounds",
+                        view.set_bounds(rect(0.0, UI_HEIGHT, w, h - UI_HEIGHT)),
+                    );
+                    warn(
+                        "memory level",
+                        view.set_memory_usage_level(MemoryUsageLevel::Normal),
+                    );
+                    warn("focus", view.focus());
+                }
             } else {
-                warn("hide", tab.view.set_visible(false));
-                self.apply_memory_level(tab);
+                if tab.state == TabState::Active {
+                    tab.state = TabState::Background;
+                    tab.last_active = now;
+                }
+                if let Some(view) = &tab.view {
+                    warn("hide", view.set_visible(false));
+                }
             }
         }
         self.push_state();
-    }
-
-    fn apply_memory_level(&self, tab: &Tab) {
-        let level = if self.low_mem {
-            MemoryUsageLevel::Low
-        } else {
-            MemoryUsageLevel::Normal
-        };
-        warn("memory level", tab.view.set_memory_usage_level(level));
     }
 
     fn close_tab(&mut self, id: u64) {
@@ -188,7 +279,74 @@ impl Browser {
         self.tabs
             .iter()
             .find(|t| Some(t.id) == self.active)
-            .map(|t| &t.view)
+            .and_then(|t| t.view.as_ref())
+    }
+
+    /// Runs the background-tab policy and applies its decisions.
+    fn tick(&mut self) {
+        let Some(cfg) = self.policy.config() else {
+            return;
+        };
+        let now = Instant::now();
+        let infos: Vec<TabInfo> = self
+            .tabs
+            .iter()
+            .map(|t| TabInfo {
+                id: TabId(t.id),
+                state: t.state,
+                idle: now.saturating_duration_since(t.last_active),
+                audible: t.view.as_ref().is_some_and(is_audible),
+                busy: t.loading,
+                pinned: false,
+            })
+            .collect();
+
+        let actions = policy::evaluate(&cfg, &infos);
+        if actions.is_empty() {
+            return;
+        }
+        for action in actions {
+            match action {
+                Action::Suspend(TabId(id)) => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                        if let Some(view) = &tab.view {
+                            warn(
+                                "suspend",
+                                view.set_memory_usage_level(MemoryUsageLevel::Low),
+                            );
+                        }
+                        tab.state = TabState::Suspended;
+                    }
+                }
+                Action::Discard(TabId(id)) => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                        // Dropping the WebView frees its renderer resources.
+                        tab.view = None;
+                        tab.state = TabState::Discarded;
+                    }
+                }
+            }
+        }
+        self.push_state();
+    }
+
+    fn set_policy(&mut self, mode: PolicyMode) {
+        self.policy = mode;
+        if mode == PolicyMode::Off {
+            // Undo suspension; discarded tabs come back when next activated.
+            for tab in &mut self.tabs {
+                if tab.state == TabState::Suspended {
+                    if let Some(view) = &tab.view {
+                        warn(
+                            "memory level",
+                            view.set_memory_usage_level(MemoryUsageLevel::Normal),
+                        );
+                    }
+                    tab.state = TabState::Background;
+                }
+            }
+        }
+        self.push_state();
     }
 
     fn push_state(&self) {
@@ -197,13 +355,18 @@ impl Browser {
             .iter()
             .map(|t| {
                 let title = if t.title.is_empty() { &t.url } else { &t.title };
-                serde_json::json!({ "id": t.id, "title": title, "url": t.url })
+                serde_json::json!({
+                    "id": t.id,
+                    "title": title,
+                    "url": t.url,
+                    "state": state_name(t.state),
+                })
             })
             .collect();
         let state = serde_json::json!({
             "tabs": tabs,
             "active": self.active,
-            "lowMem": self.low_mem,
+            "policy": self.policy.name(),
         });
         warn(
             "ui update",
@@ -256,12 +419,8 @@ impl Browser {
                     warn("reload", view.reload());
                 }
             }
-            "lowmem" => {
-                self.low_mem = msg["on"].as_bool().unwrap_or(false);
-                for tab in self.tabs.iter().filter(|t| Some(t.id) != self.active) {
-                    self.apply_memory_level(tab);
-                }
-                self.push_state();
+            "policy" => {
+                self.set_policy(PolicyMode::parse(msg["mode"].as_str().unwrap_or("off")));
             }
             _ => {}
         }
@@ -277,9 +436,10 @@ impl Browser {
                     self.push_state();
                 }
             }
-            UserEvent::Url(id, url) => {
+            UserEvent::Page(id, started, url) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                     tab.url = url;
+                    tab.loading = started;
                     self.push_state();
                 }
             }
@@ -314,13 +474,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         tabs: Vec::new(),
         active: None,
         next_id: 1,
-        low_mem: false,
+        policy: PolicyMode::Off,
         proxy,
         _context: context,
     };
 
+    let mut next_tick = Instant::now() + TICK;
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
         match event {
             Event::WindowEvent {
                 event: WindowEvent::Resized(_),
@@ -329,9 +489,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => *control_flow = ControlFlow::Exit,
+            } => {
+                *control_flow = ControlFlow::Exit;
+                return;
+            }
             Event::UserEvent(user_event) => browser.handle_user_event(user_event),
             _ => {}
+        }
+
+        // Only wake periodically while a policy is active.
+        if browser.policy == PolicyMode::Off {
+            *control_flow = ControlFlow::Wait;
+        } else {
+            let now = Instant::now();
+            if now >= next_tick {
+                browser.tick();
+                next_tick = now + TICK;
+            }
+            *control_flow = ControlFlow::WaitUntil(next_tick);
         }
     })
 }

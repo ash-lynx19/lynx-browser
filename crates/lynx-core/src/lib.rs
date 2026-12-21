@@ -4,6 +4,7 @@
 //! be unit-tested on any operating system.
 
 pub mod omnibox;
+pub mod policy;
 
 /// Unique identifier of a tab within one browser session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

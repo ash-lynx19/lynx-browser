@@ -11,6 +11,8 @@
   .tab { display: flex; align-items: center; gap: 6px; max-width: 220px; min-width: 90px; height: 32px;
     padding: 0 8px 0 12px; border-radius: 8px 8px 0 0; background: #262a33; cursor: default; flex: 0 1 220px; }
   .tab.active { background: #323744; }
+  .tab.s-suspended { opacity: .75; }
+  .tab.s-discarded { opacity: .5; font-style: italic; }
   .tab .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
   .tab .x, #new, #bar button { border: 0; background: transparent; color: inherit; border-radius: 6px;
     width: 24px; height: 24px; cursor: pointer; font-size: 14px; }
@@ -31,7 +33,13 @@
   <button id="fwd" title="Forward">&#8594;</button>
   <button id="reload" title="Reload">&#8635;</button>
   <input id="url" placeholder="Search or enter address" spellcheck="false">
-  <label title="Background tabs use WebView2's low memory target"><input id="low" type="checkbox"> low-mem</label>
+  <label title="Background tab policy: low memory target, then discard">policy
+    <select id="policy">
+      <option value="off">off</option>
+      <option value="default">default (1 min / 30 min)</option>
+      <option value="aggressive">aggressive (5 s / 1 min)</option>
+    </select>
+  </label>
   <select id="test" title="Spike test pages">
     <option value="">test pages…</option>
     <option value="https://accounts.google.com/">Google sign-in</option>
@@ -44,14 +52,14 @@
   const post = (m) => window.ipc.postMessage(JSON.stringify(m));
   const tabsEl = document.getElementById("tabs");
   const urlEl = document.getElementById("url");
-  const lowEl = document.getElementById("low");
+  const policyEl = document.getElementById("policy");
 
   // Page titles are untrusted input: only ever set them with textContent.
   window.lynxState = (s) => {
     tabsEl.replaceChildren();
     for (const t of s.tabs) {
       const el = document.createElement("div");
-      el.className = "tab" + (t.id === s.active ? " active" : "");
+      el.className = "tab s-" + t.state + (t.id === s.active ? " active" : "");
       const label = document.createElement("span");
       label.className = "t";
       label.textContent = t.title;
@@ -69,7 +77,7 @@
     plus.textContent = "+";
     plus.onclick = () => post({ cmd: "new" });
     tabsEl.append(plus);
-    lowEl.checked = s.lowMem;
+    policyEl.value = s.policy;
   };
 
   urlEl.addEventListener("keydown", (e) => {
@@ -78,7 +86,7 @@
   document.getElementById("back").onclick = () => post({ cmd: "back" });
   document.getElementById("fwd").onclick = () => post({ cmd: "forward" });
   document.getElementById("reload").onclick = () => post({ cmd: "reload" });
-  lowEl.onchange = () => post({ cmd: "lowmem", on: lowEl.checked });
+  policyEl.onchange = () => post({ cmd: "policy", mode: policyEl.value });
   document.getElementById("test").onchange = (e) => {
     if (e.target.value) post({ cmd: "new", url: e.target.value });
     e.target.value = "";

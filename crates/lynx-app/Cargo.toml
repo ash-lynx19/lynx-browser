@@ -18,6 +18,8 @@ lynx-core = { path = "../lynx-core" }
 tao = "0.38"
 wry = "0.58"
 serde_json = "1"
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [lints]
 workspace = true
