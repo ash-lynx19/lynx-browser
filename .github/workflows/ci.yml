@@ -25,6 +25,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo build --release --workspace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lynx-windows-x64
+          path: target/release/lynx.exe
+          retention-days: 14
 
   core-linux:
     name: Platform-independent core (Linux)
