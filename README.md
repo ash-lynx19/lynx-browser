@@ -4,7 +4,9 @@ A Windows-first browser written in Rust, built on Microsoft WebView2.
 Goals: low RAM, low CPU, fast startup, efficient background tabs, a modern UI
 and excellent site compatibility.
 
-**Status: early development. Nothing here is usable yet.**
+**Status: v0.1 in development.** The browser builds and passes CI, but it has not
+been tested by hand yet. See [`docs/testing.md`](docs/testing.md) to try it and
+[`docs/roadmap.md`](docs/roadmap.md) for scope.
 
 ## Approach
 

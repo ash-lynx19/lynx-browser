@@ -1,6 +1,6 @@
 # Roadmap
 
-## v0.1: first usable browser (in progress)
+## v0.1: first usable browser (implemented, awaiting hands-on testing)
 
 Goal: something you can use for ordinary browsing every day, with the
 low-resource tab policy on by default.
