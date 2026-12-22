@@ -747,18 +747,16 @@ impl Browser {
                 }
             }
             UserEvent::Page(id, started, url) => {
-                let mut title = String::new();
-                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-                    tab.url = url.clone();
-                    tab.loading = started;
-                    if started {
-                        // The old page's title must not leak into the new page.
-                        tab.title.clear();
-                    }
-                    title = tab.title.clone();
-                } else {
+                let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
                     return;
+                };
+                tab.url = url.clone();
+                tab.loading = started;
+                if started {
+                    // The old page's title must not leak into the new page.
+                    tab.title.clear();
                 }
+                let title = tab.title.clone();
                 if !started && internal::is_recordable(&url) {
                     with_store(&self.store, |s| s.record_visit(&url, &title, now_unix()));
                 }
