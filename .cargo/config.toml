@@ -1,5 +1,5 @@
-# Link the C runtime statically so lynx.exe runs on Windows PCs that do not
-# have the Visual C++ Redistributable installed (no VCRUNTIME140*.dll needed).
+# Link the C runtime statically on Windows so lynx.exe runs on a clean machine
+# without the Visual C++ Redistributable (no VCRUNTIME140_1.dll dependency).
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 
