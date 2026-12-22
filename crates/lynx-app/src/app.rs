@@ -1,0 +1,844 @@
+//! The Lynx browser shell (Windows only).
+//!
+//! One tao window holds a browser-UI WebView (tabs, address bar) and one child
+//! WebView per tab. All WebViews share one WebView2 environment, with separate
+//! profiles for the UI and for web pages. History, bookmarks and the session
+//! live in SQLite (`lynx-storage`); internal `lynx://` pages are served by a
+//! custom protocol.
+
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use lynx_core::internal;
+use lynx_core::omnibox;
+use lynx_core::pages::{self, Link};
+use lynx_core::policy::{self, Action, PolicyConfig, TabInfo};
+use lynx_core::shortcuts::{self, Modifiers, Shortcut};
+use lynx_core::{TabId, TabState};
+use lynx_storage::{Session, SessionTab, Store};
+use tao::dpi::LogicalSize as WindowSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::window::{Window, WindowBuilder};
+use webview2_com::AcceleratorKeyPressedEventHandler;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2_8, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows_core::{Interface, BOOL};
+use wry::dpi::{LogicalPosition, LogicalSize};
+use wry::{
+    MemoryUsageLevel, NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
+    WebViewBuilderExtWindows, WebViewExtWindows,
+};
+
+const UI_PROFILE: &str = "lynx-ui";
+const CONTENT_PROFILE: &str = "lynx-default";
+const UI_HEIGHT: f64 = 96.0;
+const TICK: Duration = Duration::from_secs(5);
+const MAX_CLOSED_TABS: usize = 20;
+const HISTORY_PAGE_LIMIT: usize = 500;
+
+type SharedStore = Arc<Mutex<Store>>;
+
+#[derive(Debug)]
+enum UserEvent {
+    /// Raw JSON message from the browser UI.
+    Ui(String),
+    Title(u64, String),
+    /// Page load started (`true`) or finished (`false`) for a tab.
+    Page(u64, bool, String),
+    NewTab(String),
+    Shortcut(Shortcut),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyMode {
+    Off,
+    Default,
+    Aggressive,
+}
+
+impl PolicyMode {
+    fn parse(s: &str) -> Self {
+        match s {
+            "off" => Self::Off,
+            "aggressive" => Self::Aggressive,
+            _ => Self::Default,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Default => "default",
+            Self::Aggressive => "aggressive",
+        }
+    }
+
+    fn config(self) -> Option<PolicyConfig> {
+        match self {
+            Self::Off => None,
+            Self::Default => Some(PolicyConfig::default()),
+            Self::Aggressive => Some(PolicyConfig {
+                suspend_after: Duration::from_secs(5),
+                discard_after: Duration::from_secs(60),
+                keep_warm: 1,
+            }),
+        }
+    }
+}
+
+struct Tab {
+    id: u64,
+    /// `None` while the tab is discarded.
+    view: Option<WebView>,
+    state: TabState,
+    title: String,
+    url: String,
+    loading: bool,
+    last_active: Instant,
+}
+
+struct Browser {
+    window: Window,
+    ui: WebView,
+    store: SharedStore,
+    tabs: Vec<Tab>,
+    active: Option<u64>,
+    next_id: u64,
+    policy: PolicyMode,
+    /// Recently closed tabs (url, title), newest last.
+    closed: Vec<(String, String)>,
+    proxy: EventLoopProxy<UserEvent>,
+    // Kept alive for the lifetime of the UI webview.
+    _context: WebContext,
+}
+
+fn warn<T, E: std::fmt::Display>(what: &str, result: Result<T, E>) {
+    if let Err(e) = result {
+        eprintln!("lynx: {what} failed: {e}");
+    }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn lynx_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Lynx")
+}
+
+fn content_size(window: &Window) -> (f64, f64) {
+    let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+    (size.width, size.height)
+}
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    Rect {
+        position: LogicalPosition::new(x, y).into(),
+        size: LogicalSize::new(w.max(1.0), h.max(1.0)).into(),
+    }
+}
+
+fn state_name(state: TabState) -> &'static str {
+    match state {
+        TabState::Active => "active",
+        TabState::Background => "background",
+        TabState::Suspended => "suspended",
+        TabState::Discarded => "discarded",
+    }
+}
+
+/// Runs `f` against the shared store, logging (not propagating) failures.
+fn with_store<T>(
+    store: &SharedStore,
+    f: impl FnOnce(&mut Store) -> lynx_storage::Result<T>,
+) -> Option<T> {
+    let mut guard = store.lock().ok()?;
+    match f(&mut guard) {
+        Ok(value) => Some(value),
+        Err(e) => {
+            eprintln!("lynx: storage error: {e}");
+            None
+        }
+    }
+}
+
+/// Whether the page is playing audio. Errs on the side of "yes" so a tab we
+/// cannot inspect (older runtime) is never discarded by mistake.
+fn is_audible(view: &WebView) -> bool {
+    let Ok(webview8) = view.webview().cast::<ICoreWebView2_8>() else {
+        return true;
+    };
+    let mut playing = BOOL(0);
+    // SAFETY: `playing` is a valid out-pointer for the duration of the call.
+    match unsafe { webview8.IsDocumentPlayingAudio(&mut playing) } {
+        Ok(()) => playing.as_bool(),
+        Err(_) => true,
+    }
+}
+
+fn key_down(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
+    // SAFETY: GetKeyState has no preconditions.
+    (unsafe { GetKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0
+}
+
+/// Routes browser shortcuts to the app even while a web page has keyboard
+/// focus. Runs in the trusted host, so pages cannot fake or observe it.
+fn install_shortcuts(view: &WebView, proxy: EventLoopProxy<UserEvent>) {
+    let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_sender, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+        // SAFETY: valid out-pointers for the duration of each call.
+        unsafe { args.KeyEventKind(&mut kind)? };
+        if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+            && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+        {
+            return Ok(());
+        }
+        let mut vk = 0u32;
+        unsafe { args.VirtualKey(&mut vk)? };
+        let mods = Modifiers {
+            ctrl: key_down(VK_CONTROL),
+            shift: key_down(VK_SHIFT),
+            alt: key_down(VK_MENU),
+        };
+        if let Some(shortcut) = shortcuts::from_key(vk, mods) {
+            unsafe { args.SetHandled(true)? };
+            let _ = proxy.send_event(UserEvent::Shortcut(shortcut));
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    // SAFETY: the handler and token outlive the call; the controller is alive.
+    warn("install shortcuts", unsafe {
+        view.controller()
+            .add_AcceleratorKeyPressed(&handler, &mut token)
+    });
+}
+
+fn serve_internal(store: &SharedStore, path: &str) -> wry::http::Response<Cow<'static, [u8]>> {
+    let history_links = |limit: usize| -> Vec<Link> {
+        with_store(store, |s| s.recent_history(limit))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| Link {
+                url: h.url,
+                title: h.title,
+                note: if h.visit_count > 1 {
+                    format!("{} visits", h.visit_count)
+                } else {
+                    String::new()
+                },
+            })
+            .collect()
+    };
+    let bookmark_links = || -> Vec<Link> {
+        with_store(store, |s| s.bookmarks())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| Link {
+                url: b.url,
+                title: b.title,
+                note: String::new(),
+            })
+            .collect()
+    };
+
+    let (status, html) = match path {
+        "/" | "/newtab" => {
+            let mut bookmarks = bookmark_links();
+            bookmarks.truncate(8);
+            (200, pages::new_tab(&bookmarks, &history_links(8)))
+        }
+        "/history" => (200, pages::history(&history_links(HISTORY_PAGE_LIMIT))),
+        "/bookmarks" => (200, pages::bookmarks(&bookmark_links())),
+        _ => (404, pages::not_found()),
+    };
+    wry::http::Response::builder()
+        .status(status)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Content-Security-Policy", pages::CSP)
+        .header("X-Frame-Options", "DENY")
+        .header("Cache-Control", "no-store")
+        .body(Cow::Owned(html.into_bytes()))
+        .unwrap_or_default()
+}
+
+impl Browser {
+    fn layout(&self) {
+        let (w, h) = content_size(&self.window);
+        warn(
+            "ui bounds",
+            self.ui.set_bounds(rect(0.0, 0.0, w, UI_HEIGHT)),
+        );
+        if let Some(view) = self.active_view() {
+            warn(
+                "tab bounds",
+                view.set_bounds(rect(0.0, UI_HEIGHT, w, h - UI_HEIGHT)),
+            );
+        }
+    }
+
+    fn create_view(&self, id: u64, url: &str) -> wry::Result<WebView> {
+        let (w, h) = content_size(&self.window);
+        let (p_window, p_title, p_load) =
+            (self.proxy.clone(), self.proxy.clone(), self.proxy.clone());
+        let store = Arc::clone(&self.store);
+        let view = WebViewBuilder::new()
+            // Share the UI webview's environment: one browser process group.
+            .with_environment(self.ui.environment())
+            .with_profile_name(CONTENT_PROFILE)
+            .with_bounds(rect(0.0, UI_HEIGHT, w, h - UI_HEIGHT))
+            .with_custom_protocol("lynx".to_string(), move |_id, request| {
+                serve_internal(&store, request.uri().path())
+            })
+            .with_url(url)
+            .with_new_window_req_handler(move |target, _features| {
+                let _ = p_window.send_event(UserEvent::NewTab(target));
+                NewWindowResponse::Deny
+            })
+            .with_document_title_changed_handler(move |title| {
+                let _ = p_title.send_event(UserEvent::Title(id, title));
+            })
+            .with_on_page_load_handler(move |event, url| {
+                let started = matches!(event, PageLoadEvent::Started);
+                let _ = p_load.send_event(UserEvent::Page(id, started, url));
+            })
+            .build_as_child(&self.window)?;
+        install_shortcuts(&view, self.proxy.clone());
+        Ok(view)
+    }
+
+    fn new_tab(&mut self, input: &str) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let url = omnibox::normalize(input);
+        match self.create_view(id, &url) {
+            Ok(view) => {
+                self.tabs.push(Tab {
+                    id,
+                    view: Some(view),
+                    state: TabState::Background,
+                    title: String::new(),
+                    url,
+                    loading: true,
+                    last_active: Instant::now(),
+                });
+                self.activate(id);
+            }
+            Err(e) => eprintln!("lynx: creating tab failed: {e}"),
+        }
+    }
+
+    /// Adds a tab without creating its WebView; it loads when first selected.
+    fn add_discarded_tab(&mut self, url: String, title: String) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.tabs.push(Tab {
+            id,
+            view: None,
+            state: TabState::Discarded,
+            title,
+            url,
+            loading: false,
+            last_active: Instant::now(),
+        });
+    }
+
+    fn activate(&mut self, id: u64) {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        // Recreate the WebView of a discarded tab on demand.
+        if self.tabs[pos].view.is_none() {
+            let url = self.tabs[pos].url.clone();
+            match self.create_view(id, &url) {
+                Ok(view) => {
+                    self.tabs[pos].view = Some(view);
+                    self.tabs[pos].loading = true;
+                }
+                Err(e) => {
+                    eprintln!("lynx: restoring tab failed: {e}");
+                    return;
+                }
+            }
+        }
+        self.active = Some(id);
+        let now = Instant::now();
+        let (w, h) = content_size(&self.window);
+        for tab in &mut self.tabs {
+            if tab.id == id {
+                tab.state = TabState::Active;
+                if let Some(view) = &tab.view {
+                    warn("show", view.set_visible(true));
+                    warn(
+                        "bounds",
+                        view.set_bounds(rect(0.0, UI_HEIGHT, w, h - UI_HEIGHT)),
+                    );
+                    warn(
+                        "memory level",
+                        view.set_memory_usage_level(MemoryUsageLevel::Normal),
+                    );
+                    warn("focus", view.focus());
+                }
+            } else {
+                if tab.state == TabState::Active {
+                    tab.state = TabState::Background;
+                    tab.last_active = now;
+                }
+                if let Some(view) = &tab.view {
+                    warn("hide", view.set_visible(false));
+                }
+            }
+        }
+        self.update_window_title();
+        self.push_state();
+        self.save_session();
+    }
+
+    fn close_tab(&mut self, id: u64) {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        // Dropping the WebView closes its controller.
+        let tab = self.tabs.remove(pos);
+        if !tab.url.is_empty() && tab.url != "about:blank" {
+            self.closed.push((tab.url, tab.title));
+            if self.closed.len() > MAX_CLOSED_TABS {
+                self.closed.remove(0);
+            }
+        }
+        if self.tabs.is_empty() {
+            self.active = None;
+            self.new_tab(&internal::internal_url("newtab"));
+        } else if self.active == Some(id) {
+            let next = self.tabs[pos.min(self.tabs.len() - 1)].id;
+            self.activate(next);
+        } else {
+            self.push_state();
+            self.save_session();
+        }
+    }
+
+    fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.iter().find(|t| Some(t.id) == self.active)
+    }
+
+    fn active_view(&self) -> Option<&WebView> {
+        self.active_tab().and_then(|t| t.view.as_ref())
+    }
+
+    fn update_window_title(&self) {
+        let title = match self.active_tab() {
+            Some(t) if !t.title.is_empty() => format!("{} - Lynx", t.title),
+            _ => "Lynx".to_string(),
+        };
+        self.window.set_title(&title);
+    }
+
+    fn save_session(&self) {
+        let mut active = 0;
+        let mut tabs = Vec::new();
+        for tab in &self.tabs {
+            if tab.url.is_empty() || tab.url == "about:blank" {
+                continue;
+            }
+            if Some(tab.id) == self.active {
+                active = tabs.len();
+            }
+            tabs.push(SessionTab {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+            });
+        }
+        with_store(&self.store, |s| s.save_session(&Session { tabs, active }));
+    }
+
+    /// Opens the saved session (lazily: only the active tab gets a WebView),
+    /// or a new tab page on first run.
+    fn restore_session(&mut self) {
+        let session = with_store(&self.store, |s| s.load_session()).unwrap_or_default();
+        if session.tabs.is_empty() {
+            self.new_tab(&internal::internal_url("newtab"));
+            return;
+        }
+        for (i, tab) in session.tabs.into_iter().enumerate() {
+            if i == session.active {
+                self.new_tab(&tab.url);
+            } else {
+                self.add_discarded_tab(tab.url, tab.title);
+            }
+        }
+        // The active tab was created mid-loop; make sure it is selected.
+        if let Some(id) = self.active {
+            self.activate(id);
+        }
+    }
+
+    /// Runs the background-tab policy and applies its decisions.
+    fn tick(&mut self) {
+        let Some(cfg) = self.policy.config() else {
+            return;
+        };
+        let now = Instant::now();
+        let infos: Vec<TabInfo> = self
+            .tabs
+            .iter()
+            .map(|t| TabInfo {
+                id: TabId(t.id),
+                state: t.state,
+                idle: now.saturating_duration_since(t.last_active),
+                audible: t.view.as_ref().is_some_and(is_audible),
+                busy: t.loading,
+                pinned: false,
+            })
+            .collect();
+
+        let actions = policy::evaluate(&cfg, &infos);
+        if actions.is_empty() {
+            return;
+        }
+        for action in actions {
+            match action {
+                Action::Suspend(TabId(id)) => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                        if let Some(view) = &tab.view {
+                            warn(
+                                "suspend",
+                                view.set_memory_usage_level(MemoryUsageLevel::Low),
+                            );
+                        }
+                        tab.state = TabState::Suspended;
+                    }
+                }
+                Action::Discard(TabId(id)) => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                        // Dropping the WebView frees its renderer resources.
+                        tab.view = None;
+                        tab.state = TabState::Discarded;
+                    }
+                }
+            }
+        }
+        self.push_state();
+    }
+
+    /// Whether the periodic tick has any work to look at.
+    fn needs_tick(&self) -> bool {
+        self.policy != PolicyMode::Off
+            && self
+                .tabs
+                .iter()
+                .any(|t| matches!(t.state, TabState::Background | TabState::Suspended))
+    }
+
+    fn set_policy(&mut self, mode: PolicyMode) {
+        self.policy = mode;
+        if mode == PolicyMode::Off {
+            // Undo suspension; discarded tabs come back when next activated.
+            for tab in &mut self.tabs {
+                if tab.state == TabState::Suspended {
+                    if let Some(view) = &tab.view {
+                        warn(
+                            "memory level",
+                            view.set_memory_usage_level(MemoryUsageLevel::Normal),
+                        );
+                    }
+                    tab.state = TabState::Background;
+                }
+            }
+        }
+        self.push_state();
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if !internal::is_recordable(&tab.url) {
+            return;
+        }
+        let (url, title) = (tab.url.clone(), tab.title.clone());
+        with_store(&self.store, |s| {
+            if s.is_bookmarked(&url)? {
+                s.remove_bookmark(&url)
+            } else {
+                s.add_bookmark(&url, &title, now_unix())
+            }
+        });
+        self.push_state();
+    }
+
+    fn focus_address(&self) {
+        warn("focus ui", self.ui.focus());
+        warn(
+            "focus address",
+            self.ui
+                .evaluate_script("window.lynxFocusAddress && window.lynxFocusAddress()"),
+        );
+    }
+
+    fn cycle_tab(&mut self, step: isize) {
+        let Some(pos) = self.tabs.iter().position(|t| Some(t.id) == self.active) else {
+            return;
+        };
+        let len = self.tabs.len() as isize;
+        let next = (pos as isize + step).rem_euclid(len) as usize;
+        let id = self.tabs[next].id;
+        self.activate(id);
+    }
+
+    fn goto_tab(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get(index) {
+            let id = tab.id;
+            self.activate(id);
+        }
+    }
+
+    fn handle_shortcut(&mut self, shortcut: Shortcut) {
+        match shortcut {
+            Shortcut::NewTab => {
+                self.new_tab(&internal::internal_url("newtab"));
+                self.focus_address();
+            }
+            Shortcut::CloseTab => {
+                if let Some(id) = self.active {
+                    self.close_tab(id);
+                }
+            }
+            Shortcut::ReopenClosedTab => {
+                if let Some((url, _title)) = self.closed.pop() {
+                    self.new_tab(&url);
+                }
+            }
+            Shortcut::FocusAddress => self.focus_address(),
+            Shortcut::Reload => {
+                if let Some(view) = self.active_view() {
+                    warn("reload", view.reload());
+                }
+            }
+            Shortcut::NextTab => self.cycle_tab(1),
+            Shortcut::PrevTab => self.cycle_tab(-1),
+            Shortcut::GoToTab(n) => self.goto_tab(usize::from(n).saturating_sub(1)),
+            Shortcut::LastTab => self.goto_tab(self.tabs.len().saturating_sub(1)),
+            Shortcut::Back => {
+                if let Some(view) = self.active_view() {
+                    warn("back", view.evaluate_script("history.back()"));
+                }
+            }
+            Shortcut::Forward => {
+                if let Some(view) = self.active_view() {
+                    warn("forward", view.evaluate_script("history.forward()"));
+                }
+            }
+            Shortcut::ToggleBookmark => self.toggle_bookmark(),
+            Shortcut::ShowHistory => self.new_tab(&internal::internal_url("history")),
+            Shortcut::ShowBookmarks => self.new_tab(&internal::internal_url("bookmarks")),
+        }
+    }
+
+    fn push_state(&self) {
+        let active_url = self.active_tab().map(|t| t.url.clone()).unwrap_or_default();
+        let can_bookmark = internal::is_recordable(&active_url);
+        let bookmarked = can_bookmark
+            && with_store(&self.store, |s| s.is_bookmarked(&active_url)).unwrap_or(false);
+
+        let tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let url = internal::to_display(&t.url);
+                let title = if t.title.is_empty() { &url } else { &t.title };
+                serde_json::json!({
+                    "id": t.id,
+                    "title": title,
+                    "url": url,
+                    "icon": internal::favicon_url(&t.url),
+                    "state": state_name(t.state),
+                    "loading": t.loading,
+                })
+            })
+            .collect();
+        let state = serde_json::json!({
+            "tabs": tabs,
+            "active": self.active,
+            "policy": self.policy.name(),
+            "bookmarked": bookmarked,
+            "canBookmark": can_bookmark,
+        });
+        warn(
+            "ui update",
+            self.ui
+                .evaluate_script(&format!("window.lynxState({state})")),
+        );
+    }
+
+    fn handle_ui_message(&mut self, raw: &str) {
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return;
+        };
+        let id = msg["id"].as_u64();
+        match msg["cmd"].as_str().unwrap_or_default() {
+            "ready" => {
+                if self.tabs.is_empty() {
+                    self.restore_session();
+                } else {
+                    self.push_state();
+                }
+            }
+            "new" => self.new_tab(msg["url"].as_str().unwrap_or("lynx://newtab")),
+            "switch" => {
+                if let Some(id) = id {
+                    self.activate(id);
+                }
+            }
+            "close" => {
+                if let Some(id) = id {
+                    self.close_tab(id);
+                }
+            }
+            "nav" => {
+                if let (Some(view), Some(input)) = (self.active_view(), msg["url"].as_str()) {
+                    warn("navigate", view.load_url(&omnibox::normalize(input)));
+                }
+            }
+            "back" => self.handle_shortcut(Shortcut::Back),
+            "forward" => self.handle_shortcut(Shortcut::Forward),
+            "reload" => self.handle_shortcut(Shortcut::Reload),
+            "bookmark" => self.toggle_bookmark(),
+            "policy" => {
+                self.set_policy(PolicyMode::parse(msg["mode"].as_str().unwrap_or("default")));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_user_event(&mut self, event: UserEvent) {
+        match event {
+            UserEvent::Ui(raw) => self.handle_ui_message(&raw),
+            UserEvent::NewTab(url) => self.new_tab(&url),
+            UserEvent::Shortcut(shortcut) => self.handle_shortcut(shortcut),
+            UserEvent::Title(id, title) => {
+                let mut url = None;
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.title = title.clone();
+                    url = Some(tab.url.clone());
+                }
+                if let Some(url) = url {
+                    if internal::is_recordable(&url) {
+                        with_store(&self.store, |s| s.update_title(&url, &title));
+                    }
+                    self.update_window_title();
+                    self.push_state();
+                    self.save_session();
+                }
+            }
+            UserEvent::Page(id, started, url) => {
+                let mut title = String::new();
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.url = url.clone();
+                    tab.loading = started;
+                    if started {
+                        // The old page's title must not leak into the new page.
+                        tab.title.clear();
+                    }
+                    title = tab.title.clone();
+                } else {
+                    return;
+                }
+                if !started && internal::is_recordable(&url) {
+                    with_store(&self.store, |s| s.record_visit(&url, &title, now_unix()));
+                }
+                self.update_window_title();
+                self.push_state();
+                if !started {
+                    self.save_session();
+                }
+            }
+        }
+    }
+}
+
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = lynx_dir();
+    let store: SharedStore = Arc::new(Mutex::new(Store::open(&dir.join("lynx.db"))?));
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let window = WindowBuilder::new()
+        .with_title("Lynx")
+        .with_inner_size(WindowSize::new(1280.0, 800.0))
+        .build(&event_loop)?;
+
+    let mut context = WebContext::new(Some(dir.join("UserData")));
+    let (w, _) = content_size(&window);
+    let ui_proxy = proxy.clone();
+    let ui = WebViewBuilder::new_with_web_context(&mut context)
+        .with_profile_name(UI_PROFILE)
+        .with_bounds(rect(0.0, 0.0, w, UI_HEIGHT))
+        .with_html(include_str!("ui.html"))
+        .with_ipc_handler(move |request| {
+            let _ = ui_proxy.send_event(UserEvent::Ui(request.into_body()));
+        })
+        .build_as_child(&window)?;
+    install_shortcuts(&ui, proxy.clone());
+
+    let mut browser = Browser {
+        window,
+        ui,
+        store,
+        tabs: Vec::new(),
+        active: None,
+        next_id: 1,
+        policy: PolicyMode::Default,
+        closed: Vec::new(),
+        proxy,
+        _context: context,
+    };
+
+    let mut next_tick = Instant::now() + TICK;
+    event_loop.run(move |event, _, control_flow| {
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_),
+                ..
+            } => browser.layout(),
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                browser.save_session();
+                *control_flow = ControlFlow::Exit;
+                return;
+            }
+            Event::UserEvent(user_event) => browser.handle_user_event(user_event),
+            _ => {}
+        }
+
+        // Only wake periodically while there is something for the policy to do.
+        if browser.needs_tick() {
+            let now = Instant::now();
+            if now >= next_tick {
+                browser.tick();
+                next_tick = now + TICK;
+            }
+            *control_flow = ControlFlow::WaitUntil(next_tick);
+        } else {
+            *control_flow = ControlFlow::Wait;
+        }
+    })
+}

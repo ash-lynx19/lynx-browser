@@ -1,14 +1,13 @@
 //! Lynx Browser entry point.
-//!
-//! Currently runs the WebView2 architecture spike on Windows; see
-//! `docs/spike.md`.
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
-mod spike;
+mod app;
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    spike::run()
+    app::run()
 }
 
 #[cfg(not(windows))]

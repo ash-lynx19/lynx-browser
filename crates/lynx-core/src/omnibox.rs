@@ -14,6 +14,9 @@ pub fn normalize(input: &str) -> String {
     if s.is_empty() {
         return "about:blank".to_string();
     }
+    if let Some(internal) = crate::internal::from_input(s) {
+        return internal;
+    }
     if has_scheme(s) {
         return s.to_string();
     }
@@ -65,6 +68,11 @@ mod tests {
     #[test]
     fn empty_is_blank() {
         assert_eq!(normalize("   "), "about:blank");
+    }
+
+    #[test]
+    fn lynx_scheme_maps_to_internal_pages() {
+        assert_eq!(normalize("lynx://history"), "http://lynx.localhost/history");
     }
 
     #[test]

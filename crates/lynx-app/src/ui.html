@@ -11,6 +11,10 @@
   .tab { display: flex; align-items: center; gap: 6px; max-width: 220px; min-width: 90px; height: 32px;
     padding: 0 8px 0 12px; border-radius: 8px 8px 0 0; background: #262a33; cursor: default; flex: 0 1 220px; }
   .tab.active { background: #323744; }
+  .tab .ic { width: 14px; height: 14px; flex: none; border-radius: 3px; }
+  .tab.loading .t::before { content: "\25CC  "; display: inline-block; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #star.on { color: #ffd54a; }
   .tab.s-suspended { opacity: .75; }
   .tab.s-discarded { opacity: .5; font-style: italic; }
   .tab .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
@@ -33,6 +37,9 @@
   <button id="fwd" title="Forward">&#8594;</button>
   <button id="reload" title="Reload">&#8635;</button>
   <input id="url" placeholder="Search or enter address" spellcheck="false">
+  <button id="star" title="Bookmark this page (Ctrl+D)">&#9734;</button>
+  <button id="bm" title="Bookmarks (Ctrl+Shift+O)">&#9733;&#8942;</button>
+  <button id="hist" title="History (Ctrl+H)">&#128339;</button>
   <label title="Background tab policy: low memory target, then discard">policy
     <select id="policy">
       <option value="off">off</option>
@@ -40,13 +47,6 @@
       <option value="aggressive">aggressive (5 s / 1 min)</option>
     </select>
   </label>
-  <select id="test" title="Spike test pages">
-    <option value="">test pages…</option>
-    <option value="https://accounts.google.com/">Google sign-in</option>
-    <option value="https://shaka-player-demo.appspot.com/demo/">Widevine / DRM demo</option>
-    <option value="https://www.youtube.com/">YouTube</option>
-    <option value="https://www.netflix.com/">Netflix</option>
-  </select>
 </div>
 <script>
   const post = (m) => window.ipc.postMessage(JSON.stringify(m));
@@ -59,7 +59,15 @@
     tabsEl.replaceChildren();
     for (const t of s.tabs) {
       const el = document.createElement("div");
-      el.className = "tab s-" + t.state + (t.id === s.active ? " active" : "");
+      el.className = "tab s-" + t.state + (t.id === s.active ? " active" : "") + (t.loading ? " loading" : "");
+      if (t.icon) {
+        const ic = document.createElement("img");
+        ic.className = "ic";
+        ic.referrerPolicy = "no-referrer";
+        ic.onerror = () => ic.remove();
+        ic.src = t.icon;
+        el.append(ic);
+      }
       const label = document.createElement("span");
       label.className = "t";
       label.textContent = t.title;
@@ -78,6 +86,10 @@
     plus.onclick = () => post({ cmd: "new" });
     tabsEl.append(plus);
     policyEl.value = s.policy;
+    const star = document.getElementById("star");
+    star.textContent = s.bookmarked ? "\u2605" : "\u2606";
+    star.className = s.bookmarked ? "on" : "";
+    star.disabled = !s.canBookmark;
   };
 
   urlEl.addEventListener("keydown", (e) => {
@@ -87,10 +99,10 @@
   document.getElementById("fwd").onclick = () => post({ cmd: "forward" });
   document.getElementById("reload").onclick = () => post({ cmd: "reload" });
   policyEl.onchange = () => post({ cmd: "policy", mode: policyEl.value });
-  document.getElementById("test").onchange = (e) => {
-    if (e.target.value) post({ cmd: "new", url: e.target.value });
-    e.target.value = "";
-  };
+  document.getElementById("star").onclick = () => post({ cmd: "bookmark" });
+  document.getElementById("bm").onclick = () => post({ cmd: "new", url: "lynx://bookmarks" });
+  document.getElementById("hist").onclick = () => post({ cmd: "new", url: "lynx://history" });
+  window.lynxFocusAddress = () => { urlEl.focus(); urlEl.select(); };
   post({ cmd: "ready" });
 </script>
 </body>

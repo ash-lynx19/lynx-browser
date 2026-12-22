@@ -3,8 +3,11 @@
 //! This crate must not depend on any windowing or WebView code so that it can
 //! be unit-tested on any operating system.
 
+pub mod internal;
 pub mod omnibox;
+pub mod pages;
 pub mod policy;
+pub mod shortcuts;
 
 /// Unique identifier of a tab within one browser session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

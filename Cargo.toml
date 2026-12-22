@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lynx-core", "crates/lynx-app"]
+members = ["crates/lynx-core", "crates/lynx-storage", "crates/lynx-app"]
 
 [workspace.package]
 version = "0.0.1"

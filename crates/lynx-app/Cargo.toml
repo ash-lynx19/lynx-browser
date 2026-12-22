@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 lynx-core = { path = "../lynx-core" }
+lynx-storage = { path = "../lynx-storage" }
 
 [target.'cfg(windows)'.dependencies]
 tao = "0.38"
@@ -20,6 +21,7 @@ wry = "0.58"
 serde_json = "1"
 webview2-com = "0.39"
 windows-core = "0.62"
+windows = { version = "0.62", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 
 [lints]
 workspace = true
