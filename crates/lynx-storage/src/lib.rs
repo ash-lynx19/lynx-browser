@@ -108,10 +108,11 @@ impl Store {
     }
 
     /// Updates the title of an already recorded page (titles often arrive
-    /// after the load finishes).
+    /// after the load finishes). An empty title never erases a known one.
     pub fn update_title(&self, url: &str, title: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE history SET title = ?2 WHERE url = ?1",
+            "UPDATE history SET title = CASE WHEN ?2 = '' THEN title ELSE ?2 END
+             WHERE url = ?1",
             params![url, title],
         )?;
         Ok(())
@@ -273,6 +274,15 @@ mod tests {
         let h = s.recent_history(10).unwrap();
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].title, "Late title");
+    }
+
+    #[test]
+    fn empty_title_update_does_not_erase_a_known_title() {
+        let s = store();
+        s.record_visit("https://a.dev/", "Known", 1).unwrap();
+        s.update_title("https://a.dev/", "").unwrap();
+        let h = s.recent_history(10).unwrap();
+        assert_eq!(h[0].title, "Known");
     }
 
     #[test]

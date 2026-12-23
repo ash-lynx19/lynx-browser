@@ -21,14 +21,17 @@ use lynx_storage::{Session, SessionTab, Store};
 use tao::dpi::LogicalSize as WindowSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{Window, WindowBuilder};
-use webview2_com::AcceleratorKeyPressedEventHandler;
+use tao::window::{Fullscreen, Window, WindowBuilder};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_8, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
 };
+use webview2_com::{
+    take_pwstr, AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
+    SourceChangedEventHandler,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
-use windows_core::{Interface, BOOL};
+use windows_core::{Interface, BOOL, PWSTR};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{
     MemoryUsageLevel, NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
@@ -51,6 +54,10 @@ enum UserEvent {
     Title(u64, String),
     /// Page load started (`true`) or finished (`false`) for a tab.
     Page(u64, bool, String),
+    /// The page URL changed without a full load (single-page-app navigation).
+    Source(u64, String),
+    /// The page entered (`true`) or left (`false`) fullscreen.
+    Fullscreen(u64, bool),
     NewTab(String),
     Shortcut(Shortcut),
 }
@@ -100,6 +107,7 @@ struct Tab {
     title: String,
     url: String,
     loading: bool,
+    fullscreen: bool,
     last_active: Instant,
 }
 
@@ -111,6 +119,8 @@ struct Browser {
     active: Option<u64>,
     next_id: u64,
     policy: PolicyMode,
+    /// Whether the OS window is in borderless fullscreen for a page.
+    window_fullscreen: bool,
     /// Recently closed tabs (url, title), newest last.
     closed: Vec<(String, String)>,
     proxy: EventLoopProxy<UserEvent>,
@@ -229,6 +239,47 @@ fn install_shortcuts(view: &WebView, proxy: EventLoopProxy<UserEvent>) {
     });
 }
 
+/// Subscribes to WebView2 events that wry does not expose: URL changes made
+/// without a page load (single-page apps) and fullscreen element changes.
+fn install_page_hooks(view: &WebView, id: u64, proxy: EventLoopProxy<UserEvent>) {
+    let webview = view.webview();
+
+    let p_source = proxy.clone();
+    let source_handler = SourceChangedEventHandler::create(Box::new(move |webview, _args| {
+        let Some(webview) = webview else {
+            return Ok(());
+        };
+        let mut uri = PWSTR::null();
+        // SAFETY: `uri` is a valid out-pointer for the duration of the call.
+        unsafe { webview.Source(&mut uri)? };
+        let url = take_pwstr(uri);
+        if !url.is_empty() {
+            let _ = p_source.send_event(UserEvent::Source(id, url));
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    warn("install source handler", unsafe {
+        webview.add_SourceChanged(&source_handler, &mut token)
+    });
+
+    let fullscreen_handler =
+        ContainsFullScreenElementChangedEventHandler::create(Box::new(move |webview, _args| {
+            let Some(webview) = webview else {
+                return Ok(());
+            };
+            let mut fullscreen = BOOL(0);
+            // SAFETY: `fullscreen` is a valid out-pointer for the call.
+            unsafe { webview.ContainsFullScreenElement(&mut fullscreen)? };
+            let _ = proxy.send_event(UserEvent::Fullscreen(id, fullscreen.as_bool()));
+            Ok(())
+        }));
+    let mut token = 0i64;
+    warn("install fullscreen handler", unsafe {
+        webview.add_ContainsFullScreenElementChanged(&fullscreen_handler, &mut token)
+    });
+}
+
 fn serve_internal(store: &SharedStore, path: &str) -> wry::http::Response<Cow<'static, [u8]>> {
     let history_links = |limit: usize| -> Vec<Link> {
         with_store(store, |s| s.recent_history(limit))
@@ -278,8 +329,27 @@ fn serve_internal(store: &SharedStore, path: &str) -> wry::http::Response<Cow<'s
 }
 
 impl Browser {
-    fn layout(&self) {
+    fn layout(&mut self) {
         let (w, h) = content_size(&self.window);
+        // A fullscreen page takes the whole screen and covers the browser UI.
+        let fullscreen = self.active_tab().is_some_and(|t| t.fullscreen);
+        if fullscreen != self.window_fullscreen {
+            self.window_fullscreen = fullscreen;
+            if fullscreen {
+                self.window
+                    .set_fullscreen(Some(Fullscreen::Borderless(None)));
+            } else {
+                self.window.set_fullscreen(None);
+            }
+        }
+        if fullscreen {
+            warn("hide ui", self.ui.set_visible(false));
+            if let Some(view) = self.active_view() {
+                warn("tab bounds", view.set_bounds(rect(0.0, 0.0, w, h)));
+            }
+            return;
+        }
+        warn("show ui", self.ui.set_visible(true));
         warn(
             "ui bounds",
             self.ui.set_bounds(rect(0.0, 0.0, w, UI_HEIGHT)),
@@ -319,6 +389,7 @@ impl Browser {
             })
             .build_as_child(&self.window)?;
         install_shortcuts(&view, self.proxy.clone());
+        install_page_hooks(&view, id, self.proxy.clone());
         Ok(view)
     }
 
@@ -335,6 +406,7 @@ impl Browser {
                     title: String::new(),
                     url,
                     loading: true,
+                    fullscreen: false,
                     last_active: Instant::now(),
                 });
                 self.activate(id);
@@ -354,6 +426,7 @@ impl Browser {
             title,
             url,
             loading: false,
+            fullscreen: false,
             last_active: Instant::now(),
         });
     }
@@ -399,11 +472,14 @@ impl Browser {
                     tab.state = TabState::Background;
                     tab.last_active = now;
                 }
+                // A hidden page leaves fullscreen; do not keep a stale flag.
+                tab.fullscreen = false;
                 if let Some(view) = &tab.view {
                     warn("hide", view.set_visible(false));
                 }
             }
         }
+        self.layout();
         self.update_window_title();
         self.push_state();
         self.save_session();
@@ -732,6 +808,11 @@ impl Browser {
             UserEvent::NewTab(url) => self.new_tab(&url),
             UserEvent::Shortcut(shortcut) => self.handle_shortcut(shortcut),
             UserEvent::Title(id, title) => {
+                // WebView2 does not fire a title event when the title stays the
+                // same, and an empty title must never erase a known one.
+                if title.trim().is_empty() {
+                    return;
+                }
                 let mut url = None;
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                     tab.title = title.clone();
@@ -752,18 +833,65 @@ impl Browser {
                 };
                 tab.url = url.clone();
                 tab.loading = started;
-                if started {
-                    // The old page's title must not leak into the new page.
-                    tab.title.clear();
-                }
+                // Keep the old title while the new page loads. WebView2 does
+                // not fire DocumentTitleChanged when the title does not change,
+                // so the title is read again when the load finishes.
                 let title = tab.title.clone();
                 if !started && internal::is_recordable(&url) {
                     with_store(&self.store, |s| s.record_visit(&url, &title, now_unix()));
+                }
+                let view = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| t.view.as_ref());
+                if !started {
+                    if let Some(view) = view {
+                        let proxy = self.proxy.clone();
+                        warn(
+                            "read title",
+                            view.evaluate_script_with_callback("document.title", move |json| {
+                                if let Ok(title) = serde_json::from_str::<String>(&json) {
+                                    if !title.trim().is_empty() {
+                                        let _ = proxy.send_event(UserEvent::Title(id, title));
+                                    }
+                                }
+                            }),
+                        );
+                    }
                 }
                 self.update_window_title();
                 self.push_state();
                 if !started {
                     self.save_session();
+                }
+            }
+            UserEvent::Source(id, url) => {
+                let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+                    return;
+                };
+                if tab.url == url || url.is_empty() {
+                    return;
+                }
+                tab.url = url.clone();
+                let title = tab.title.clone();
+                // Single-page-app navigation: the old URL is already in
+                // history, so record the new URL under the current title. The
+                // title event that follows corrects it if it changes.
+                if internal::is_recordable(&url) {
+                    with_store(&self.store, |s| s.record_visit(&url, &title, now_unix()));
+                }
+                self.update_window_title();
+                self.push_state();
+                self.save_session();
+            }
+            UserEvent::Fullscreen(id, fullscreen) => {
+                let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+                    return;
+                };
+                tab.fullscreen = fullscreen;
+                if self.active == Some(id) {
+                    self.layout();
                 }
             }
         }
@@ -803,6 +931,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         active: None,
         next_id: 1,
         policy: PolicyMode::Default,
+        window_fullscreen: false,
         closed: Vec::new(),
         proxy,
         _context: context,
