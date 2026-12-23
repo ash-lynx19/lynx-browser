@@ -22,18 +22,24 @@ use lynx_storage::{Session, SessionTab, Store};
 use tao::dpi::LogicalSize as WindowSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::windows::WindowExtWindows;
 use tao::window::{Fullscreen, Window, WindowBuilder};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2DownloadOperation, ICoreWebView2_4, ICoreWebView2_8,
-    COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
-    COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    ICoreWebView2DownloadOperation, ICoreWebView2NavigationStartingEventArgs3, ICoreWebView2_4,
+    ICoreWebView2_8, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_NAVIGATION_KIND_BACK_OR_FORWARD, COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT,
+    COREWEBVIEW2_NAVIGATION_KIND_RELOAD,
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
     ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler,
-    SourceChangedEventHandler, StateChangedEventHandler,
+    NavigationStartingEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
 };
+use windows::Win32::Foundation::{HWND, SYSTEMTIME};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows_core::{Interface, BOOL, PWSTR};
 use wry::dpi::{LogicalPosition, LogicalSize};
@@ -64,6 +70,9 @@ enum UserEvent {
     Source(u64, String),
     /// The page entered (`true`) or left (`false`) fullscreen.
     Fullscreen(u64, bool),
+    /// A navigation started: `true` for a new page, `false` for a reload or a
+    /// Back/Forward move (those do not count as new visits).
+    VisitKind(u64, bool),
     /// A download started or changed its progress or state.
     Download(DownloadUpdate),
     NewTab(String),
@@ -138,7 +147,20 @@ struct Tab {
     url: String,
     loading: bool,
     fullscreen: bool,
+    /// Whether the load now running counts as a new history visit.
+    count_visit: bool,
+    /// The next load is a Reload, Back or Forward started by the browser UI;
+    /// it must not add a history visit.
+    skip_visit: bool,
     last_active: Instant,
+}
+
+/// A tab closed by the user, kept so Ctrl+Shift+T can reopen it.
+struct ClosedTab {
+    url: String,
+    title: String,
+    /// Position in the tab strip when it was closed.
+    index: usize,
 }
 
 struct Browser {
@@ -155,8 +177,8 @@ struct Browser {
     downloads_open: bool,
     /// Last user-visible error, shown as a small banner in the browser UI.
     error: Option<String>,
-    /// Recently closed tabs (url, title), newest last.
-    closed: Vec<(String, String)>,
+    /// Recently closed tabs, newest last.
+    closed: Vec<ClosedTab>,
     proxy: EventLoopProxy<UserEvent>,
     // Kept alive for the lifetime of the UI webview.
     _context: WebContext,
@@ -185,6 +207,36 @@ fn lynx_dir() -> PathBuf {
 fn content_size(window: &Window) -> (f64, f64) {
     let size = window.inner_size().to_logical::<f64>(window.scale_factor());
     (size.width, size.height)
+}
+
+/// Formats a Unix time as local date and time, e.g. `2026-12-23 20:32`.
+fn format_local_time(unix: i64) -> String {
+    let (year, month, day, hour, minute, second) = pages::utc_parts(unix);
+    let utc = SYSTEMTIME {
+        wYear: year as u16,
+        wMonth: month,
+        wDayOfWeek: 0,
+        wDay: day,
+        wHour: hour,
+        wMinute: minute,
+        wSecond: second,
+        wMilliseconds: 0,
+    };
+    // SAFETY: `local` is a valid out-pointer for the call.
+    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let converted = unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut local) };
+    if converted.is_ok() {
+        pages::format_time((
+            local.wYear as i32,
+            local.wMonth,
+            local.wDay,
+            local.wHour,
+            local.wMinute,
+            local.wSecond,
+        ))
+    } else {
+        pages::format_time((year, month, day, hour, minute, second))
+    }
 }
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
@@ -279,10 +331,20 @@ fn install_page_hooks(view: &WebView, id: u64, proxy: EventLoopProxy<UserEvent>)
     let webview = view.webview();
 
     let p_source = proxy.clone();
-    let source_handler = SourceChangedEventHandler::create(Box::new(move |webview, _args| {
+    let source_handler = SourceChangedEventHandler::create(Box::new(move |webview, args| {
         let Some(webview) = webview else {
             return Ok(());
         };
+        // A new-document source change is a normal page load: the page-load
+        // events update the URL and record the visit. Only same-document
+        // changes (single-page apps) are handled here.
+        if let Some(args) = args {
+            let mut new_document = BOOL(0);
+            // SAFETY: `new_document` is a valid out-pointer for the call.
+            if unsafe { args.IsNewDocument(&mut new_document) }.is_ok() && new_document.as_bool() {
+                return Ok(());
+            }
+        }
         let mut uri = PWSTR::null();
         // SAFETY: `uri` is a valid out-pointer for the duration of the call.
         unsafe { webview.Source(&mut uri)? };
@@ -297,6 +359,7 @@ fn install_page_hooks(view: &WebView, id: u64, proxy: EventLoopProxy<UserEvent>)
         webview.add_SourceChanged(&source_handler, &mut token)
     });
 
+    let p_fullscreen = proxy.clone();
     let fullscreen_handler =
         ContainsFullScreenElementChangedEventHandler::create(Box::new(move |webview, _args| {
             let Some(webview) = webview else {
@@ -305,12 +368,36 @@ fn install_page_hooks(view: &WebView, id: u64, proxy: EventLoopProxy<UserEvent>)
             let mut fullscreen = BOOL(0);
             // SAFETY: `fullscreen` is a valid out-pointer for the call.
             unsafe { webview.ContainsFullScreenElement(&mut fullscreen)? };
-            let _ = proxy.send_event(UserEvent::Fullscreen(id, fullscreen.as_bool()));
+            let _ = p_fullscreen.send_event(UserEvent::Fullscreen(id, fullscreen.as_bool()));
             Ok(())
         }));
     let mut token = 0i64;
     warn("install fullscreen handler", unsafe {
         webview.add_ContainsFullScreenElementChanged(&fullscreen_handler, &mut token)
+    });
+
+    // Only a new document counts as a history visit; reloads and Back/Forward
+    // moves do not increase the visit count.
+    let starting_handler =
+        NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut count = true;
+            if let Ok(args3) = args.cast::<ICoreWebView2NavigationStartingEventArgs3>() {
+                let mut kind = COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT;
+                // SAFETY: `kind` is a valid out-pointer for the call.
+                if unsafe { args3.NavigationKind(&mut kind) }.is_ok() {
+                    count = kind.0 != COREWEBVIEW2_NAVIGATION_KIND_RELOAD.0
+                        && kind.0 != COREWEBVIEW2_NAVIGATION_KIND_BACK_OR_FORWARD.0;
+                }
+            }
+            let _ = proxy.send_event(UserEvent::VisitKind(id, count));
+            Ok(())
+        }));
+    let mut token = 0i64;
+    warn("install navigation starting handler", unsafe {
+        webview.add_NavigationStarting(&starting_handler, &mut token)
     });
 }
 
@@ -398,42 +485,74 @@ fn read_download(id: u64, operation: &ICoreWebView2DownloadOperation) -> Downloa
     }
 }
 
-fn serve_internal(store: &SharedStore, path: &str) -> wry::http::Response<Cow<'static, [u8]>> {
-    let history_links = |limit: usize| -> Vec<Link> {
+fn serve_internal(
+    store: &SharedStore,
+    uri: &wry::http::Uri,
+) -> wry::http::Response<Cow<'static, [u8]>> {
+    let path = uri.path();
+    let query = uri.query().unwrap_or_default();
+
+    let history_links = |limit: usize, with_actions: bool| -> Vec<Link> {
         with_store(store, |s| s.recent_history(limit))
             .unwrap_or_default()
             .into_iter()
-            .map(|h| Link {
-                url: h.url,
-                title: h.title,
-                note: if h.visit_count > 1 {
-                    format!("{} visits", h.visit_count)
-                } else {
-                    String::new()
-                },
+            .map(|h| {
+                let mut link =
+                    Link::new(h.url.clone(), h.title).with_time(format_local_time(h.last_visit));
+                if h.visit_count > 1 {
+                    link = link.with_note(format!("{} visits", h.visit_count));
+                }
+                if with_actions {
+                    link = link.with_delete(pages::action_url("history/delete", &h.url));
+                }
+                link
             })
             .collect()
     };
-    let bookmark_links = || -> Vec<Link> {
+    let bookmark_links = |with_actions: bool| -> Vec<Link> {
         with_store(store, |s| s.bookmarks())
             .unwrap_or_default()
             .into_iter()
-            .map(|b| Link {
-                url: b.url,
-                title: b.title,
-                note: String::new(),
+            .map(|b| {
+                let mut link = Link::new(b.url.clone(), b.title);
+                if with_actions {
+                    link = link.with_delete(pages::action_url("bookmarks/delete", &b.url));
+                }
+                link
             })
             .collect()
     };
 
     let (status, html) = match path {
         "/" | "/newtab" => {
-            let mut bookmarks = bookmark_links();
+            let mut bookmarks = bookmark_links(false);
             bookmarks.truncate(8);
-            (200, pages::new_tab(&bookmarks, &history_links(8)))
+            (200, pages::new_tab(&bookmarks, &history_links(8, false)))
         }
-        "/history" => (200, pages::history(&history_links(HISTORY_PAGE_LIMIT))),
-        "/bookmarks" => (200, pages::bookmarks(&bookmark_links())),
+        "/history" => (
+            200,
+            pages::history(&history_links(HISTORY_PAGE_LIMIT, true)),
+        ),
+        "/bookmarks" => (200, pages::bookmarks(&bookmark_links(true))),
+        "/history/delete" | "/bookmarks/delete" => {
+            let target = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("url="))
+                .and_then(pages::decode_query);
+            if let Some(url) = target {
+                if path == "/history/delete" {
+                    with_store(store, |s| s.remove_history(&url));
+                } else {
+                    with_store(store, |s| s.remove_bookmark(&url));
+                }
+            }
+            let back = if path == "/history/delete" {
+                "history"
+            } else {
+                "bookmarks"
+            };
+            (200, pages::redirect_back(back))
+        }
         _ => (404, pages::not_found()),
     };
     wry::http::Response::builder()
@@ -504,7 +623,7 @@ impl Browser {
             .with_profile_name(CONTENT_PROFILE)
             .with_bounds(rect(0.0, ui_height, w, h - ui_height))
             .with_custom_protocol("lynx".to_string(), move |_id, request| {
-                serve_internal(&store, request.uri().path())
+                serve_internal(&store, request.uri())
             })
             .with_url(url)
             .with_new_window_req_handler(move |target, _features| {
@@ -539,11 +658,48 @@ impl Browser {
                     url,
                     loading: true,
                     fullscreen: false,
+                    count_visit: true,
+                    skip_visit: false,
                     last_active: Instant::now(),
                 });
                 self.activate(id);
             }
             Err(e) => eprintln!("lynx: creating tab failed: {e}"),
+        }
+    }
+
+    /// Reopens a closed tab at the position it had in the tab strip.
+    fn reopen_tab(&mut self, closed: ClosedTab) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let url = omnibox::normalize(&closed.url);
+        match self.create_view(id, &url) {
+            Ok(view) => {
+                let index = closed.index.min(self.tabs.len());
+                self.tabs.insert(
+                    index,
+                    Tab {
+                        id,
+                        view: Some(view),
+                        state: TabState::Background,
+                        title: closed.title,
+                        url,
+                        loading: true,
+                        fullscreen: false,
+                        count_visit: true,
+                        skip_visit: false,
+                        last_active: Instant::now(),
+                    },
+                );
+                self.activate(id);
+            }
+            Err(e) => {
+                eprintln!("lynx: reopening tab failed: {e}");
+                self.error = Some(format!("Could not reopen the tab: {e}"));
+                // Keep it so the user can try again.
+                self.closed.push(closed);
+                self.push_state();
+            }
         }
     }
 
@@ -559,6 +715,8 @@ impl Browser {
             url,
             loading: false,
             fullscreen: false,
+            count_visit: true,
+            skip_visit: false,
             last_active: Instant::now(),
         });
     }
@@ -630,7 +788,11 @@ impl Browser {
         // Dropping the WebView closes its controller.
         let tab = self.tabs.remove(pos);
         if !tab.url.is_empty() && tab.url != "about:blank" {
-            self.closed.push((tab.url, tab.title));
+            self.closed.push(ClosedTab {
+                url: tab.url,
+                title: tab.title,
+                index: pos,
+            });
             if self.closed.len() > MAX_CLOSED_TABS {
                 self.closed.remove(0);
             }
@@ -805,6 +967,17 @@ impl Browser {
         );
     }
 
+    /// Marks the next load of the active tab as a Reload, Back or Forward move
+    /// so it does not add a history visit.
+    fn skip_active_visit(&mut self) {
+        if let Some(tab) = self
+            .active
+            .and_then(|id| self.tabs.iter_mut().find(|t| t.id == id))
+        {
+            tab.skip_visit = true;
+        }
+    }
+
     fn cycle_tab(&mut self, step: isize) {
         let Some(pos) = self.tabs.iter().position(|t| Some(t.id) == self.active) else {
             return;
@@ -834,8 +1007,8 @@ impl Browser {
                 }
             }
             Shortcut::ReopenClosedTab => {
-                if let Some((url, _title)) = self.closed.pop() {
-                    self.new_tab(&url);
+                if let Some(closed) = self.closed.pop() {
+                    self.reopen_tab(closed);
                 }
             }
             Shortcut::OpenDownloads => {
@@ -845,6 +1018,7 @@ impl Browser {
             }
             Shortcut::FocusAddress => self.focus_address(),
             Shortcut::Reload => {
+                self.skip_active_visit();
                 if let Some(view) = self.active_view() {
                     warn("reload", view.reload());
                 }
@@ -854,11 +1028,15 @@ impl Browser {
             Shortcut::GoToTab(n) => self.goto_tab(usize::from(n).saturating_sub(1)),
             Shortcut::LastTab => self.goto_tab(self.tabs.len().saturating_sub(1)),
             Shortcut::Back => {
+                // WebView2 reports a script history.back() as a normal new page,
+                // so the app marks the move itself.
+                self.skip_active_visit();
                 if let Some(view) = self.active_view() {
                     warn("back", view.evaluate_script("history.back()"));
                 }
             }
             Shortcut::Forward => {
+                self.skip_active_visit();
                 if let Some(view) = self.active_view() {
                     warn("forward", view.evaluate_script("history.forward()"));
                 }
@@ -964,6 +1142,7 @@ impl Browser {
                         tab.url = url.clone();
                     }
                     tab.loading = true;
+                    tab.skip_visit = false;
                 }
                 self.error = None;
                 if let Some(view) = self.active_view() {
@@ -1055,8 +1234,13 @@ impl Browser {
                 // not fire DocumentTitleChanged when the title does not change,
                 // so the title is read again when the load finishes.
                 let title = tab.title.clone();
-                if !started && internal::is_recordable(&url) {
-                    with_store(&self.store, |s| s.record_visit(&url, &title, now_unix()));
+                if !started {
+                    // Reloads and Back/Forward moves are not new visits.
+                    if tab.count_visit && !tab.skip_visit && internal::is_recordable(&url) {
+                        with_store(&self.store, |s| s.record_visit(&url, &title, now_unix()));
+                    }
+                    tab.count_visit = true;
+                    tab.skip_visit = false;
                 }
                 let view = self
                     .tabs
@@ -1092,11 +1276,10 @@ impl Browser {
                     return;
                 }
                 tab.url = url.clone();
-                let title = tab.title.clone();
-                // Single-page-app navigation: the old URL is already in
-                // history, so record the new URL under the current title. The
-                // title event that follows corrects it if it changes.
+                // Only same-document changes reach here, so this is a
+                // single-page app navigation and counts as a new visit.
                 if internal::is_recordable(&url) {
+                    let title = tab.title.clone();
                     with_store(&self.store, |s| s.record_visit(&url, &title, now_unix()));
                 }
                 self.update_window_title();
@@ -1110,6 +1293,11 @@ impl Browser {
                 tab.fullscreen = fullscreen;
                 if self.active == Some(id) {
                     self.layout();
+                }
+            }
+            UserEvent::VisitKind(id, count) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    tab.count_visit = count;
                 }
             }
             UserEvent::Download(update) => self.handle_download(update),
@@ -1157,6 +1345,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_title("Lynx")
         .with_inner_size(WindowSize::new(1280.0, 800.0))
         .build(&event_loop)?;
+
+    // Keep the native title bar dark so it matches the dark browser chrome,
+    // whatever the Windows app theme is.
+    let dark = BOOL(1);
+    // SAFETY: the window handle is valid and `dark` outlives the call.
+    warn("dark title bar", unsafe {
+        DwmSetWindowAttribute(
+            HWND(window.hwnd() as *mut std::ffi::c_void),
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark as *const BOOL).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+    });
 
     let mut context = WebContext::new(Some(dir.join("UserData")));
     let (w, _) = content_size(&window);

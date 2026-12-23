@@ -139,6 +139,13 @@ impl Store {
         Ok(())
     }
 
+    /// Removes one page from history. A missing URL is not an error.
+    pub fn remove_history(&self, url: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM history WHERE url = ?1", params![url])?;
+        Ok(())
+    }
+
     // ---- bookmarks -----------------------------------------------------
 
     pub fn add_bookmark(&self, url: &str, title: &str, now: i64) -> Result<()> {
@@ -263,6 +270,18 @@ mod tests {
         assert_eq!(s.recent_history(3).unwrap().len(), 3);
         s.clear_history().unwrap();
         assert!(s.recent_history(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_one_history_entry() {
+        let s = store();
+        s.record_visit("https://a.dev/", "A", 1).unwrap();
+        s.record_visit("https://b.dev/", "B", 2).unwrap();
+        s.remove_history("https://a.dev/").unwrap();
+        s.remove_history("https://missing.dev/").unwrap();
+        let h = s.recent_history(10).unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].url, "https://b.dev/");
     }
 
     #[test]
