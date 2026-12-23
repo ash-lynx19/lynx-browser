@@ -79,6 +79,10 @@ mod tests {
     fn keeps_existing_scheme() {
         assert_eq!(normalize("https://a.dev/x"), "https://a.dev/x");
         assert_eq!(normalize("about:blank"), "about:blank");
+        assert_eq!(
+            normalize("data:text/html,<h1>hi</h1>"),
+            "data:text/html,<h1>hi</h1>"
+        );
     }
 
     #[test]

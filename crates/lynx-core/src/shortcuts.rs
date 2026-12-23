@@ -19,6 +19,7 @@ pub enum Shortcut {
     ToggleBookmark,
     ShowHistory,
     ShowBookmarks,
+    OpenDownloads,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,6 +53,7 @@ pub fn from_key(vk: u32, m: Modifiers) -> Option<Shortcut> {
             VK_F5 => Some(Reload),
             _ if letter('D') && !m.shift => Some(ToggleBookmark),
             _ if letter('H') && !m.shift => Some(ShowHistory),
+            _ if letter('J') && !m.shift => Some(OpenDownloads),
             _ if letter('O') && m.shift => Some(ShowBookmarks),
             VK_TAB => Some(if m.shift { PrevTab } else { NextTab }),
             VK_NEXT => Some(NextTab),
@@ -138,6 +140,7 @@ mod tests {
             from_key('O' as u32, CTRL_SHIFT),
             Some(Shortcut::ShowBookmarks)
         );
+        assert_eq!(from_key('J' as u32, CTRL), Some(Shortcut::OpenDownloads));
     }
 
     #[test]

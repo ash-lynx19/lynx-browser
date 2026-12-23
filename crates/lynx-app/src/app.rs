@@ -7,7 +7,8 @@
 //! custom protocol.
 
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,12 +24,15 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Fullscreen, Window, WindowBuilder};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2_8, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    ICoreWebView2DownloadOperation, ICoreWebView2_4, ICoreWebView2_8,
+    COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
+    COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
 };
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
-    SourceChangedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
+    ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler,
+    SourceChangedEventHandler, StateChangedEventHandler,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows_core::{Interface, BOOL, PWSTR};
@@ -41,6 +45,8 @@ use wry::{
 const UI_PROFILE: &str = "lynx-ui";
 const CONTENT_PROFILE: &str = "lynx-default";
 const UI_HEIGHT: f64 = 96.0;
+/// Extra height of the browser UI while the downloads panel is open.
+const DOWNLOAD_PANEL_HEIGHT: f64 = 150.0;
 const TICK: Duration = Duration::from_secs(5);
 const MAX_CLOSED_TABS: usize = 20;
 const HISTORY_PAGE_LIMIT: usize = 500;
@@ -58,8 +64,32 @@ enum UserEvent {
     Source(u64, String),
     /// The page entered (`true`) or left (`false`) fullscreen.
     Fullscreen(u64, bool),
+    /// A download started or changed its progress or state.
+    Download(DownloadUpdate),
     NewTab(String),
     Shortcut(Shortcut),
+}
+
+/// One download, as tracked by the browser UI.
+struct Download {
+    id: u64,
+    name: String,
+    path: String,
+    received: i64,
+    /// `-1` when the server did not send a size.
+    total: i64,
+    /// `"progress"`, `"done"` or `"interrupted"`.
+    state: &'static str,
+}
+
+/// A download update sent from a WebView2 event handler to the event loop.
+#[derive(Debug, Clone)]
+struct DownloadUpdate {
+    id: u64,
+    path: String,
+    received: i64,
+    total: i64,
+    state: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +151,10 @@ struct Browser {
     policy: PolicyMode,
     /// Whether the OS window is in borderless fullscreen for a page.
     window_fullscreen: bool,
+    downloads: Vec<Download>,
+    downloads_open: bool,
+    /// Last user-visible error, shown as a small banner in the browser UI.
+    error: Option<String>,
     /// Recently closed tabs (url, title), newest last.
     closed: Vec<(String, String)>,
     proxy: EventLoopProxy<UserEvent>,
@@ -280,6 +314,90 @@ fn install_page_hooks(view: &WebView, id: u64, proxy: EventLoopProxy<UserEvent>)
     });
 }
 
+/// Subscribes to WebView2 download events so the browser UI can show progress
+/// and a way to open the folder of a finished download.
+fn install_download_handler(view: &WebView, proxy: EventLoopProxy<UserEvent>) {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+    let Ok(webview4) = view.webview().cast::<ICoreWebView2_4>() else {
+        return;
+    };
+    let handler = DownloadStartingEventHandler::create(Box::new(move |_sender, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        // SAFETY: the event arguments belong to this callback; the operation
+        // outlives it and is kept alive by the handlers below.
+        let operation = unsafe { args.DownloadOperation()? };
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let _ = proxy.send_event(UserEvent::Download(read_download(id, &operation)));
+
+        let p_bytes = proxy.clone();
+        let bytes_handler =
+            BytesReceivedChangedEventHandler::create(Box::new(move |operation, _| {
+                let Some(operation) = operation else {
+                    return Ok(());
+                };
+                let _ = p_bytes.send_event(UserEvent::Download(read_download(id, &operation)));
+                Ok(())
+            }));
+        let mut token = 0i64;
+        warn("download progress handler", unsafe {
+            operation.add_BytesReceivedChanged(&bytes_handler, &mut token)
+        });
+
+        let p_state = proxy.clone();
+        let state_handler = StateChangedEventHandler::create(Box::new(move |operation, _| {
+            let Some(operation) = operation else {
+                return Ok(());
+            };
+            let _ = p_state.send_event(UserEvent::Download(read_download(id, &operation)));
+            Ok(())
+        }));
+        let mut token = 0i64;
+        warn("download state handler", unsafe {
+            operation.add_StateChanged(&state_handler, &mut token)
+        });
+        Ok(())
+    }));
+    let mut token = 0i64;
+    warn("install download handler", unsafe {
+        webview4.add_DownloadStarting(&handler, &mut token)
+    });
+}
+
+fn read_download(id: u64, operation: &ICoreWebView2DownloadOperation) -> DownloadUpdate {
+    let mut path = PWSTR::null();
+    // SAFETY: `path` is a valid out-pointer for the call.
+    let path = match unsafe { operation.ResultFilePath(&mut path) } {
+        Ok(()) => take_pwstr(path),
+        Err(_) => String::new(),
+    };
+    let mut received = 0i64;
+    let mut total = -1i64;
+    let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+    // SAFETY: all three are valid out-pointers for the calls.
+    unsafe {
+        let _ = operation.BytesReceived(&mut received);
+        let _ = operation.TotalBytesToReceive(&mut total);
+        let _ = operation.State(&mut state);
+    }
+    let state = if state.0 == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED.0 {
+        "done"
+    } else if state.0 == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED.0 {
+        "interrupted"
+    } else {
+        "progress"
+    };
+    DownloadUpdate {
+        id,
+        path,
+        received,
+        total,
+        state,
+    }
+}
+
 fn serve_internal(store: &SharedStore, path: &str) -> wry::http::Response<Cow<'static, [u8]>> {
     let history_links = |limit: usize| -> Vec<Link> {
         with_store(store, |s| s.recent_history(limit))
@@ -329,6 +447,17 @@ fn serve_internal(store: &SharedStore, path: &str) -> wry::http::Response<Cow<'s
 }
 
 impl Browser {
+    /// Height of the browser UI: the toolbar always, plus the downloads panel
+    /// while it is open. The page area starts below it.
+    fn ui_height(&self) -> f64 {
+        UI_HEIGHT
+            + if self.downloads_open {
+                DOWNLOAD_PANEL_HEIGHT
+            } else {
+                0.0
+            }
+    }
+
     fn layout(&mut self) {
         let (w, h) = content_size(&self.window);
         // A fullscreen page takes the whole screen and covers the browser UI.
@@ -350,20 +479,22 @@ impl Browser {
             return;
         }
         warn("show ui", self.ui.set_visible(true));
+        let ui_height = self.ui_height();
         warn(
             "ui bounds",
-            self.ui.set_bounds(rect(0.0, 0.0, w, UI_HEIGHT)),
+            self.ui.set_bounds(rect(0.0, 0.0, w, ui_height)),
         );
         if let Some(view) = self.active_view() {
             warn(
                 "tab bounds",
-                view.set_bounds(rect(0.0, UI_HEIGHT, w, h - UI_HEIGHT)),
+                view.set_bounds(rect(0.0, ui_height, w, h - ui_height)),
             );
         }
     }
 
     fn create_view(&self, id: u64, url: &str) -> wry::Result<WebView> {
         let (w, h) = content_size(&self.window);
+        let ui_height = self.ui_height();
         let (p_window, p_title, p_load) =
             (self.proxy.clone(), self.proxy.clone(), self.proxy.clone());
         let store = Arc::clone(&self.store);
@@ -371,7 +502,7 @@ impl Browser {
             // Share the UI webview's environment: one browser process group.
             .with_environment(self.ui.environment())
             .with_profile_name(CONTENT_PROFILE)
-            .with_bounds(rect(0.0, UI_HEIGHT, w, h - UI_HEIGHT))
+            .with_bounds(rect(0.0, ui_height, w, h - ui_height))
             .with_custom_protocol("lynx".to_string(), move |_id, request| {
                 serve_internal(&store, request.uri().path())
             })
@@ -390,6 +521,7 @@ impl Browser {
             .build_as_child(&self.window)?;
         install_shortcuts(&view, self.proxy.clone());
         install_page_hooks(&view, id, self.proxy.clone());
+        install_download_handler(&view, self.proxy.clone());
         Ok(view)
     }
 
@@ -445,13 +577,19 @@ impl Browser {
                 }
                 Err(e) => {
                     eprintln!("lynx: restoring tab failed: {e}");
+                    // Tell the user instead of leaving the tab dimmed with no
+                    // explanation.
+                    self.error = Some(format!("Could not reopen the tab: {e}"));
+                    self.push_state();
                     return;
                 }
             }
         }
         self.active = Some(id);
+        self.error = None;
         let now = Instant::now();
         let (w, h) = content_size(&self.window);
+        let ui_height = self.ui_height();
         for tab in &mut self.tabs {
             if tab.id == id {
                 tab.state = TabState::Active;
@@ -459,7 +597,7 @@ impl Browser {
                     warn("show", view.set_visible(true));
                     warn(
                         "bounds",
-                        view.set_bounds(rect(0.0, UI_HEIGHT, w, h - UI_HEIGHT)),
+                        view.set_bounds(rect(0.0, ui_height, w, h - ui_height)),
                     );
                     warn(
                         "memory level",
@@ -700,6 +838,11 @@ impl Browser {
                     self.new_tab(&url);
                 }
             }
+            Shortcut::OpenDownloads => {
+                self.downloads_open = !self.downloads_open;
+                self.layout();
+                self.push_state();
+            }
             Shortcut::FocusAddress => self.focus_address(),
             Shortcut::Reload => {
                 if let Some(view) = self.active_view() {
@@ -748,12 +891,29 @@ impl Browser {
                 })
             })
             .collect();
+        let downloads: Vec<_> = self
+            .downloads
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "id": d.id,
+                    "name": d.name,
+                    "path": d.path,
+                    "received": d.received,
+                    "total": d.total,
+                    "state": d.state,
+                })
+            })
+            .collect();
         let state = serde_json::json!({
             "tabs": tabs,
             "active": self.active,
             "policy": self.policy.name(),
             "bookmarked": bookmarked,
             "canBookmark": can_bookmark,
+            "downloads": downloads,
+            "downloadsOpen": self.downloads_open,
+            "error": self.error.clone().unwrap_or_default(),
         });
         warn(
             "ui update",
@@ -787,8 +947,61 @@ impl Browser {
                 }
             }
             "nav" => {
-                if let (Some(view), Some(input)) = (self.active_view(), msg["url"].as_str()) {
-                    warn("navigate", view.load_url(&omnibox::normalize(input)));
+                let Some(input) = msg["url"].as_str() else {
+                    return;
+                };
+                let url = omnibox::normalize(input);
+                // Show the new URL right away only for schemes that WebView2
+                // does not report in its page events (data:, about:). Other
+                // URLs come back from the load events; a URL that turns out to
+                // be a download never loads, so the old page stays shown.
+                let opaque = url.starts_with("data:") || url.starts_with("about:");
+                if let Some(tab) = self
+                    .active
+                    .and_then(|id| self.tabs.iter_mut().find(|t| t.id == id))
+                {
+                    if opaque {
+                        tab.url = url.clone();
+                    }
+                    tab.loading = true;
+                }
+                self.error = None;
+                if let Some(view) = self.active_view() {
+                    if let Err(e) = view.load_url(&url) {
+                        eprintln!("lynx: navigate failed: {e}");
+                        self.error = Some(format!("Could not open {input}: {e}"));
+                        if let Some(tab) = self
+                            .active
+                            .and_then(|id| self.tabs.iter_mut().find(|t| t.id == id))
+                        {
+                            tab.loading = false;
+                        }
+                    }
+                }
+                self.push_state();
+                self.save_session();
+            }
+            "downloads" => {
+                self.downloads_open = msg["open"].as_bool().unwrap_or(!self.downloads_open);
+                self.layout();
+                self.push_state();
+            }
+            "reveal" => {
+                let Some(download) = id.and_then(|id| self.downloads.iter().find(|d| d.id == id))
+                else {
+                    return;
+                };
+                let folder = Path::new(&download.path)
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default();
+                if !folder.as_os_str().is_empty() {
+                    if let Err(e) = std::process::Command::new("explorer.exe")
+                        .arg(&folder)
+                        .spawn()
+                    {
+                        eprintln!("lynx: opening download folder failed: {e}");
+                    }
                 }
             }
             "back" => self.handle_shortcut(Shortcut::Back),
@@ -831,7 +1044,12 @@ impl Browser {
                 let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
                     return;
                 };
-                tab.url = url.clone();
+                // Some schemes (data:, about:) give no URL in these events;
+                // keep the URL we already know then.
+                if !url.is_empty() {
+                    tab.url = url;
+                }
+                let url = tab.url.clone();
                 tab.loading = started;
                 // Keep the old title while the new page loads. WebView2 does
                 // not fire DocumentTitleChanged when the title does not change,
@@ -894,7 +1112,37 @@ impl Browser {
                     self.layout();
                 }
             }
+            UserEvent::Download(update) => self.handle_download(update),
         }
+    }
+
+    fn handle_download(&mut self, update: DownloadUpdate) {
+        let path = update.path.clone();
+        let name = Path::new(&path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| path.clone());
+        let download = Download {
+            id: update.id,
+            name,
+            path,
+            received: update.received,
+            total: update.total,
+            state: update.state,
+        };
+        let is_new = !self.downloads.iter().any(|d| d.id == download.id);
+        if let Some(existing) = self.downloads.iter_mut().find(|d| d.id == download.id) {
+            *existing = download;
+        } else {
+            self.downloads.push(download);
+        }
+        if is_new {
+            // Show the panel so a new download is visible right away.
+            self.downloads_open = true;
+            self.layout();
+        }
+        self.push_state();
     }
 }
 
@@ -932,6 +1180,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         next_id: 1,
         policy: PolicyMode::Default,
         window_fullscreen: false,
+        downloads: Vec::new(),
+        downloads_open: false,
+        error: None,
         closed: Vec::new(),
         proxy,
         _context: context,

@@ -28,6 +28,27 @@
   #url:focus { border-color: #6ea8fe; }
   label { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
   select { background: #1b1d23; color: inherit; border: 1px solid #454b5c; border-radius: 6px; height: 28px; }
+  #dl-count { font-size: 10px; color: #6ea8fe; vertical-align: top; margin-left: 1px; }
+  #dl-panel { display: none; height: 150px; padding: 8px 10px; background: #262a33;
+    border-top: 1px solid #454b5c; overflow-y: auto; user-select: text; }
+  #dl-panel.open { display: block; }
+  #dl-head { font-weight: 600; margin-bottom: 4px; color: #c9cedb; }
+  .dl-row { display: flex; align-items: center; gap: 10px; padding: 5px 0; border-bottom: 1px solid #30343f; }
+  .dl-row:last-child { border-bottom: 0; }
+  .dl-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dl-meta { color: #a9b0c0; white-space: nowrap; min-width: 52px; text-align: right; }
+  .dl-row.done .dl-meta { color: #7ddc8a; }
+  .dl-row.interrupted .dl-meta { color: #ff8a80; }
+  .dl-bar { height: 3px; width: 120px; background: #454b5c; border-radius: 2px; overflow: hidden; flex: none; }
+  .dl-bar > i { display: block; height: 100%; background: #6ea8fe; }
+  #dl-empty { color: #a9b0c0; padding: 4px 0; }
+  .dl-btn { border: 1px solid #454b5c; background: #323744; color: inherit; border-radius: 6px;
+    height: 24px; padding: 0 8px; cursor: pointer; font: inherit; font-size: 12px; }
+  .dl-btn:hover { background: #454b5c; }
+  #toast { display: none; position: absolute; top: 63px; right: 14px; max-width: 60%; padding: 3px 10px;
+    border-radius: 6px; background: #4a2026; border: 1px solid #ff8a80; color: #ffd7d2;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #toast.show { display: block; }
 </style>
 </head>
 <body>
@@ -40,6 +61,7 @@
   <button id="star" title="Bookmark this page (Ctrl+D)">&#9734;</button>
   <button id="bm" title="Bookmarks (Ctrl+Shift+O)">&#9733;&#8942;</button>
   <button id="hist" title="History (Ctrl+H)">&#128339;</button>
+  <button id="dl" title="Downloads (Ctrl+J)">&#8681;<span id="dl-count"></span></button>
   <label title="Background tab policy: low memory target, then discard">policy
     <select id="policy">
       <option value="off">off</option>
@@ -47,14 +69,23 @@
       <option value="aggressive">aggressive (5 s / 1 min)</option>
     </select>
   </label>
+  <div id="toast"></div>
+</div>
+<div id="dl-panel">
+  <div id="dl-head">Downloads</div>
+  <div id="dl-list"></div>
 </div>
 <script>
   const post = (m) => window.ipc.postMessage(JSON.stringify(m));
   const tabsEl = document.getElementById("tabs");
   const urlEl = document.getElementById("url");
   const policyEl = document.getElementById("policy");
+  const dlPanel = document.getElementById("dl-panel");
+  const dlList = document.getElementById("dl-list");
+  const dlCount = document.getElementById("dl-count");
+  const toast = document.getElementById("toast");
 
-  // Page titles are untrusted input: only ever set them with textContent.
+  // Page titles and file names are untrusted input: only ever set them with textContent.
   window.lynxState = (s) => {
     tabsEl.replaceChildren();
     for (const t of s.tabs) {
@@ -90,6 +121,62 @@
     star.textContent = s.bookmarked ? "\u2605" : "\u2606";
     star.className = s.bookmarked ? "on" : "";
     star.disabled = !s.canBookmark;
+
+    const downloads = s.downloads || [];
+    const active = downloads.filter((d) => d.state === "progress").length;
+    dlCount.textContent = active ? String(active) : "";
+    dlList.replaceChildren();
+    if (downloads.length === 0) {
+      const empty = document.createElement("div");
+      empty.id = "dl-empty";
+      empty.textContent = "No downloads yet.";
+      dlList.append(empty);
+    }
+    for (const d of [...downloads].reverse()) {
+      const row = document.createElement("div");
+      row.className = "dl-row " + d.state;
+      const name = document.createElement("span");
+      name.className = "dl-name";
+      name.textContent = d.name;
+      name.title = d.path;
+      row.append(name);
+      if (d.state === "progress") {
+        const pct = d.total > 0 ? Math.min(100, Math.round((d.received * 100) / d.total)) : -1;
+        const bar = document.createElement("span");
+        bar.className = "dl-bar";
+        const fill = document.createElement("i");
+        if (pct >= 0) fill.style.width = pct + "%";
+        bar.append(fill);
+        row.append(bar);
+        const meta = document.createElement("span");
+        meta.className = "dl-meta";
+        if (pct >= 0) meta.textContent = pct + "%";
+        else if (d.received > 0) meta.textContent = (d.received / 1048576).toFixed(1) + " MB";
+        else meta.textContent = "Starting\u2026";
+        row.append(meta);
+      } else {
+        const meta = document.createElement("span");
+        meta.className = "dl-meta";
+        meta.textContent = d.state === "done" ? "Done" : "Failed";
+        row.append(meta);
+      }
+      if (d.path) {
+        const btn = document.createElement("button");
+        btn.className = "dl-btn";
+        btn.textContent = "Open folder";
+        btn.onclick = () => post({ cmd: "reveal", id: d.id });
+        row.append(btn);
+      }
+      dlList.append(row);
+    }
+    dlPanel.classList.toggle("open", !!s.downloadsOpen);
+    if (s.error) {
+      toast.textContent = s.error;
+      toast.classList.add("show");
+    } else {
+      toast.textContent = "";
+      toast.classList.remove("show");
+    }
   };
 
   urlEl.addEventListener("keydown", (e) => {
@@ -102,6 +189,7 @@
   document.getElementById("star").onclick = () => post({ cmd: "bookmark" });
   document.getElementById("bm").onclick = () => post({ cmd: "new", url: "lynx://bookmarks" });
   document.getElementById("hist").onclick = () => post({ cmd: "new", url: "lynx://history" });
+  document.getElementById("dl").onclick = () => post({ cmd: "downloads", open: !dlPanel.classList.contains("open") });
   window.lynxFocusAddress = () => { urlEl.focus(); urlEl.select(); };
   post({ cmd: "ready" });
 </script>
