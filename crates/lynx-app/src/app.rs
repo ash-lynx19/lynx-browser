@@ -179,6 +179,9 @@ struct Browser {
     error: Option<String>,
     /// Recently closed tabs, newest last.
     closed: Vec<ClosedTab>,
+    /// Set when the user closes the last tab: the window must exit instead of
+    /// opening a replacement tab.
+    quit: bool,
     proxy: EventLoopProxy<UserEvent>,
     // Kept alive for the lifetime of the UI webview.
     _context: WebContext,
@@ -787,6 +790,14 @@ impl Browser {
         };
         // Dropping the WebView closes its controller.
         let tab = self.tabs.remove(pos);
+        if self.tabs.is_empty() {
+            // Closing the final tab closes the window. The empty session is
+            // saved so the next launch starts with a fresh new tab page.
+            self.active = None;
+            self.quit = true;
+            self.save_session();
+            return;
+        }
         if !tab.url.is_empty() && tab.url != "about:blank" {
             self.closed.push(ClosedTab {
                 url: tab.url,
@@ -797,10 +808,7 @@ impl Browser {
                 self.closed.remove(0);
             }
         }
-        if self.tabs.is_empty() {
-            self.active = None;
-            self.new_tab(&internal::internal_url("newtab"));
-        } else if self.active == Some(id) {
+        if self.active == Some(id) {
             let next = self.tabs[pos.min(self.tabs.len() - 1)].id;
             self.activate(next);
         } else {
@@ -1385,6 +1393,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         downloads_open: false,
         error: None,
         closed: Vec::new(),
+        quit: false,
         proxy,
         _context: context,
     };
@@ -1404,7 +1413,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 *control_flow = ControlFlow::Exit;
                 return;
             }
-            Event::UserEvent(user_event) => browser.handle_user_event(user_event),
+            Event::UserEvent(user_event) => {
+                browser.handle_user_event(user_event);
+                if browser.quit {
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                }
+            }
             _ => {}
         }
 

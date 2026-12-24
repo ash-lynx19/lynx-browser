@@ -360,6 +360,22 @@ mod tests {
     }
 
     #[test]
+    fn saving_an_empty_session_clears_saved_tabs() {
+        let mut s = store();
+        s.save_session(&Session {
+            tabs: vec![SessionTab {
+                url: "https://a.dev/".into(),
+                title: "A".into(),
+            }],
+            active: 0,
+        })
+        .unwrap();
+        // Closing the final tab saves an empty session.
+        s.save_session(&Session::default()).unwrap();
+        assert_eq!(s.load_session().unwrap(), Session::default());
+    }
+
+    #[test]
     fn out_of_range_active_index_falls_back_to_first_tab() {
         let mut s = store();
         s.save_session(&Session {
